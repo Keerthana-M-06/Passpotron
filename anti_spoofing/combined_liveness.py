@@ -331,7 +331,7 @@ def reset_attempt():
 # 9. WEBCAM APPLICATION
 # =========================================================
 
-def start_combined_webcam():
+def start_combined_webcam(live_face_output_path=None):
         # Set the correct working directory for MiniFASNet
     os.chdir(REPO_DIR)
 
@@ -391,7 +391,7 @@ def start_combined_webcam():
                 )
 
                 break
-
+            original_frame = frame.copy()
             frame_count += 1
 
             # ---------------------------------------------
@@ -811,6 +811,54 @@ def start_combined_webcam():
                     state["final_result"] = (
                         "VERIFICATION IN PROGRESS"
                     )
+                               # ---------------------------------------------
+               # 3H. SAVE LIVE FACE AFTER SUCCESSFUL LIVENESS
+               # ---------------------------------------------
+
+                if (
+                   state["final_result"] == "LIVE CANDIDATE"
+                   and live_face_output_path
+               ):
+
+                   # Use the same dlib face rectangle detected
+                   # during this liveness session.
+                   height, width = original_frame.shape[:2]
+
+                   x1 = max(0, face.left())
+                   y1 = max(0, face.top())
+                   x2 = min(width, face.right())
+                   y2 = min(height, face.bottom())
+
+                   live_face_crop = original_frame[y1:y2, x1:x2]
+
+                   if live_face_crop.size > 0:
+
+                       saved = cv2.imwrite(
+                           live_face_output_path,
+                           live_face_crop
+                       )
+
+                       if saved:
+                           print(
+                               "LIVE_FACE_SAVED",
+                               live_face_output_path,
+                               flush=True
+                           )
+                       else:
+                           print(
+                               "ERROR: Could not save live face.",
+                               flush=True
+                           )
+
+                   else:
+                       print(
+                           "ERROR: Live face crop is empty.",
+                           flush=True
+                       )
+
+                   # Stop this same session immediately.
+                   # Do not capture a subsequent person's face.
+                   break
 
             # =================================================
             # 4. DISPLAY
@@ -1079,6 +1127,10 @@ def start_combined_webcam():
 
 if __name__ == "__main__":
 
-    result = start_combined_webcam()
+    live_face_output_path = (
+        sys.argv[1] if len(sys.argv) > 1 else None
+    )
+
+    result = start_combined_webcam(live_face_output_path)
 
     print("\nFinal result:", result, flush=True)

@@ -16,3 +16,24 @@ __pycache__/
 
 # Temporary files
 *.log
+
+# Python virtual environments
+venv/
+.venv/
+*_venv/
+**/venv/
+**/.venv/
+**/*_venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# IDE
+.vscode/
+
+# Environment variables
+.env
+
+# Node dependencies
+node_modules/
