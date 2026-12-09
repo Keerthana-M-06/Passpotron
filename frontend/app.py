@@ -19,6 +19,130 @@ if PROJECT_DIR not in sys.path:
 
 
 # --------------------------------------------------
+# 2A. WATCHLIST HELPER FUNCTIONS
+# --------------------------------------------------
+
+def run_face_watchlist_check(live_face_path, facenet_python):
+    """
+    Runs the face-watchlist CLI using the FaceNet virtual environment.
+    The live image must still exist when this function is called.
+    """
+
+    watchlist_script = os.path.join(
+        PROJECT_DIR,
+        "face_recognition",
+        "watchlist_face_tool.py"
+    )
+
+    if not os.path.isfile(watchlist_script):
+        raise FileNotFoundError(
+            "Face watchlist script was not found: " + watchlist_script
+        )
+
+    if not os.path.isfile(live_face_path):
+        raise FileNotFoundError(
+            "Captured live face image was not found."
+        )
+
+    process = subprocess.run(
+        [
+            facenet_python,
+            watchlist_script,
+            "check",
+            "--image",
+            live_face_path
+        ],
+        cwd=os.path.join(PROJECT_DIR, "face_recognition"),
+        capture_output=True,
+        text=True
+    )
+
+    output = process.stdout or ""
+    error_output = process.stderr or ""
+
+    if process.returncode != 0:
+        raise RuntimeError(
+            "Face watchlist process failed.\n"
+            + output + "\n" + error_output
+        )
+
+    result_status = None
+    result = {
+        "status": None,
+        "matched_code": None,
+        "matched_name": None,
+        "similarity": None,
+        "output": output
+    }
+
+    for line in output.splitlines():
+        line = line.strip()
+
+        if line.startswith("WATCHLIST_RESULT:"):
+            result_status = line.split(":", 1)[1].strip()
+
+        elif line.startswith("MATCHED_CODE:"):
+            result["matched_code"] = line.split(":", 1)[1].strip()
+
+        elif line.startswith("MATCHED_NAME:"):
+            result["matched_name"] = line.split(":", 1)[1].strip()
+
+        elif line.startswith("MATCH_SIMILARITY:"):
+            try:
+                result["similarity"] = float(
+                    line.split(":", 1)[1].strip()
+                )
+            except ValueError:
+                result["similarity"] = None
+
+        elif line.startswith("HIGHEST_SIMILARITY:"):
+            try:
+                result["similarity"] = float(
+                    line.split(":", 1)[1].strip()
+                )
+            except ValueError:
+                result["similarity"] = None
+
+    if result_status not in ("POSSIBLE_MATCH", "NO_MATCH", "NO_RECORDS"):
+        raise RuntimeError(
+            "Could not understand the face-watchlist output.\n"
+            + output + "\n" + error_output
+        )
+
+    result["status"] = result_status
+    return result
+
+
+def run_passport_watchlist_check(mrz_data):
+    """
+    Checks passport number, full name and date of birth
+    against the passport-details watchlist database.
+    """
+
+    required_fields = [
+        mrz_data.get("passport_number"),
+        mrz_data.get("name"),
+        mrz_data.get("date_of_birth")
+    ]
+
+    if not all(required_fields):
+        raise ValueError(
+            "Passport number, name or date of birth is missing from MRZ data."
+        )
+
+    from watchlist.database import initialize_database
+    from watchlist.watchlist_check import check_watchlist
+
+    initialize_database()
+
+    return check_watchlist(
+        passport_number=mrz_data.get("passport_number"),
+        full_name=mrz_data.get("name"),
+        date_of_birth=mrz_data.get("date_of_birth")
+    )
+
+
+# --------------------------------------------------
 # 2. STREAMLIT CONFIGURATION
 # --------------------------------------------------
 
@@ -65,7 +189,13 @@ default_values = {
     "passport_face_status": "NOT_STARTED",
     "liveness_result": None,
     "live_face_path": None,
-    "liveness_started": False
+    "liveness_started": False,
+    "face_match_status": None,
+    "face_similarity": None,
+    "passport_watchlist_result": None,
+    "face_watchlist_result": None,
+    "final_status": None,
+    "final_reason": None
 }
 
 for key, value in default_values.items():
@@ -105,6 +235,14 @@ if uploaded_file is not None:
 
         st.session_state.liveness_result = None
         st.session_state.liveness_started = False
+        st.session_state.live_face_path = None
+
+        st.session_state.face_match_status = None
+        st.session_state.face_similarity = None
+        st.session_state.passport_watchlist_result = None
+        st.session_state.face_watchlist_result = None
+        st.session_state.final_status = None
+        st.session_state.final_reason = None
 
     st.success("Passport image uploaded successfully!")
 
@@ -129,6 +267,14 @@ else:
 
         st.session_state.liveness_result = None
         st.session_state.liveness_started = False
+        st.session_state.live_face_path = None
+
+        st.session_state.face_match_status = None
+        st.session_state.face_similarity = None
+        st.session_state.passport_watchlist_result = None
+        st.session_state.face_watchlist_result = None
+        st.session_state.final_status = None
+        st.session_state.final_reason = None
 
 
 # --------------------------------------------------
@@ -615,33 +761,24 @@ if st.button(
        # FACENET FACE MATCHING
        # ---------------------------------------------
 
-       
-       # ---------------------------------------------
-       # FACENET FACE MATCHING
-       # ---------------------------------------------
-
        if (
            st.session_state.liveness_result == "LIVE CANDIDATE"
            and os.path.isfile(live_face_path)
            and os.path.getsize(live_face_path) > 0
        ):
 
-           st.subheader("Face Matching")
+           st.subheader("Step 5: Passport-to-Live Face Matching")
 
            passport_face_temp_path = None
 
            try:
-
-               # Create a temporary file for the passport face.
                passport_face_temp = tempfile.NamedTemporaryFile(
                    delete=False,
                    suffix=".jpg"
                )
-
                passport_face_temp_path = passport_face_temp.name
                passport_face_temp.close()
 
-               # Convert passport face from RGB to BGR.
                passport_face_bgr = cv2.cvtColor(
                    st.session_state.passport_face,
                    cv2.COLOR_RGB2BGR
@@ -657,7 +794,6 @@ if st.button(
                        "Could not save temporary passport face."
                    )
 
-               # FaceNet Python environment.
                facenet_python = os.path.join(
                    PROJECT_DIR,
                    "facenet_venv",
@@ -671,7 +807,12 @@ if st.button(
                    "run_face_matching.py"
                )
 
-               # Execute FaceNet comparison.
+               if not os.path.isfile(facenet_python):
+                   raise FileNotFoundError(
+                       "FaceNet Python environment was not found: "
+                       + facenet_python
+                   )
+
                facenet_process = subprocess.run(
                    [
                        facenet_python,
@@ -689,9 +830,8 @@ if st.button(
 
                facenet_output = facenet_process.stdout or ""
 
-               # Extract similarity score.
                if facenet_process.returncode != 0:
-
+                   st.session_state.face_match_status = "ERROR"
                    st.error("FaceNet face matching failed.")
 
                    if facenet_process.stderr.strip():
@@ -699,93 +839,236 @@ if st.button(
                            st.text(facenet_process.stderr)
 
                else:
-
                    similarity = None
 
                    for line in facenet_output.splitlines():
-
                        if line.startswith("FACE_SIMILARITY:"):
-
                            similarity = float(
                                line.split(":", 1)[1].strip()
                            )
-
                            break
 
-                   # Display the result only once.
                    if similarity is not None:
-
                        FACE_MATCH_THRESHOLD = 0.60
-
-                       st.success(
-                           "FaceNet comparison completed!"
-                       )
-
+                       st.success("FaceNet comparison completed!")
                        st.metric(
                            "Cosine Similarity",
                            "{:.4f}".format(similarity)
                        )
 
-                       if similarity >= FACE_MATCH_THRESHOLD:
+                       st.session_state.face_similarity = similarity
 
+                       if similarity >= FACE_MATCH_THRESHOLD:
+                           st.session_state.face_match_status = "MATCH"
                            st.success(
                                "FACE MATCH: Passport face and live face match."
                            )
 
-                       else:
+                           # STEP 6A: PASSPORT-DETAILS WATCHLIST
+                           st.divider()
+                           st.subheader(
+                               "Step 6: Passport Details Watchlist Check"
+                           )
 
+                           mrz_data = (
+                               st.session_state.document_result or {}
+                           ).get("mrz", {})
+
+                           try:
+                               passport_watchlist_result = (
+                                   run_passport_watchlist_check(mrz_data)
+                               )
+                               st.session_state.passport_watchlist_result = (
+                                   passport_watchlist_result
+                               )
+
+                               if passport_watchlist_result.get("found") is True:
+                                   st.warning(
+                                       "Possible passport-details watchlist "
+                                       "match found."
+                                   )
+                                   st.write(
+                                       "**Match type:**",
+                                       passport_watchlist_result.get("match_type")
+                                   )
+                                   st.write(
+                                       "**Matched record:**",
+                                       passport_watchlist_result.get(
+                                           "matched_record"
+                                       )
+                                   )
+                               elif passport_watchlist_result.get("found") is False:
+                                   st.success(
+                                       "No passport-details watchlist match found."
+                                   )
+                               else:
+                                   st.warning(
+                                       "Passport-details watchlist result "
+                                       "needs manual review."
+                                   )
+
+                           except Exception as passport_watchlist_error:
+                               st.session_state.passport_watchlist_result = {
+                                   "found": None,
+                                   "error": str(passport_watchlist_error)
+                               }
+                               st.error(
+                                   "Passport-details watchlist check failed."
+                               )
+                               st.exception(passport_watchlist_error)
+
+                           # STEP 6B: FACE WATCHLIST
+                           st.divider()
+                           st.subheader("Step 7: Face Watchlist Check")
+
+                           try:
+                               face_watchlist_result = (
+                                   run_face_watchlist_check(
+                                       live_face_path,
+                                       facenet_python
+                                   )
+                               )
+                               st.session_state.face_watchlist_result = (
+                                   face_watchlist_result
+                               )
+
+                               face_status = face_watchlist_result.get("status")
+
+                               if face_status == "POSSIBLE_MATCH":
+                                   st.warning(
+                                       "Possible face-watchlist match found."
+                                   )
+                                   st.write(
+                                       "**Matched code:**",
+                                       face_watchlist_result.get("matched_code")
+                                   )
+                                   st.write(
+                                       "**Matched name:**",
+                                       face_watchlist_result.get("matched_name")
+                                   )
+                                   if face_watchlist_result.get("similarity") is not None:
+                                       st.write(
+                                           "**Similarity:**",
+                                           "{:.4f}".format(
+                                               face_watchlist_result["similarity"]
+                                           )
+                                       )
+
+                               elif face_status == "NO_MATCH":
+                                   st.success("No face-watchlist match found.")
+                                   if face_watchlist_result.get("similarity") is not None:
+                                       st.write(
+                                           "**Highest similarity:**",
+                                           "{:.4f}".format(
+                                               face_watchlist_result["similarity"]
+                                           )
+                                       )
+
+                               elif face_status == "NO_RECORDS":
+                                   st.warning(
+                                       "The face watchlist database has no "
+                                       "enrolled records. Manual review is required."
+                                   )
+
+                           except Exception as face_watchlist_error:
+                               st.session_state.face_watchlist_result = {
+                                   "status": "ERROR",
+                                   "error": str(face_watchlist_error)
+                               }
+                               st.error("Face watchlist check failed.")
+                               st.exception(face_watchlist_error)
+
+                           # STEP 8: FINAL DECISION
+                           from decision_engine.final_decision import (
+                               make_final_decision
+                           )
+
+                           final_decision = make_final_decision(
+                               document_status=st.session_state.document_status,
+                               liveness_result=st.session_state.liveness_result,
+                               face_match_status=st.session_state.face_match_status,
+                               passport_watchlist_result=(
+                                   st.session_state.passport_watchlist_result
+                               ),
+                               face_watchlist_result=(
+                                   st.session_state.face_watchlist_result
+                               )
+                           )
+
+                           st.session_state.final_status = (
+                               final_decision["status"]
+                           )
+                           st.session_state.final_reason = (
+                               final_decision["reason"]
+                           )
+
+                       else:
+                           st.session_state.face_match_status = "MISMATCH"
                            st.error(
-                               "FACE MISMATCH: Passport face and live face do not match."
+                               "FACE MISMATCH: Passport face and live face "
+                               "do not match. Watchlist checks were skipped."
                            )
 
                    else:
-
+                       st.session_state.face_match_status = "ERROR"
                        st.error(
                            "Could not retrieve the FaceNet similarity score."
                        )
-
                        if facenet_output.strip():
                            st.text(facenet_output)
 
            except Exception as error:
-
+               if st.session_state.face_match_status is None:
+                   st.session_state.face_match_status = "ERROR"
                st.error("Face matching could not be completed.")
                st.exception(error)
 
            finally:
-
-               # Delete temporary face images after comparison.
+               # Delete images only after both watchlist checks have finished.
                for temporary_path in [
                    passport_face_temp_path,
                    live_face_path
                ]:
-
                    if temporary_path and os.path.exists(temporary_path):
-
                        try:
                            os.remove(temporary_path)
-
                        except OSError as cleanup_error:
                            st.warning(
-                               f"Could not delete temporary file: {cleanup_error}"
+                               "Could not delete temporary file: "
+                               + str(cleanup_error)
                            )
 
                st.session_state.live_face_path = None
 
        elif st.session_state.liveness_result == "LIVE CANDIDATE":
-
            st.error(
                "Liveness passed, but the captured live face image "
-               "could not be found."
+               "could not be found. Face matching and watchlist checks "
+               "were skipped."
            )
+           st.session_state.face_match_status = "ERROR"
+
+           if os.path.exists(live_face_path):
+               try:
+                   os.remove(live_face_path)
+               except OSError:
+                   pass
+
+           st.session_state.live_face_path = None
 
        else:
-
            st.info(
-               "Face matching is skipped because liveness did not "
-               "return LIVE CANDIDATE."
+               "Face matching and watchlist checks are skipped because "
+               "liveness did not return LIVE CANDIDATE."
            )
 
+           if os.path.exists(live_face_path):
+               try:
+                   os.remove(live_face_path)
+               except OSError:
+                   pass
+
+           st.session_state.live_face_path = None
     except Exception as error:
 
         st.session_state.liveness_result = "ERROR"
@@ -832,7 +1115,7 @@ if liveness_result:
 
 
 # --------------------------------------------------
-# 11. CURRENT VERIFICATION SUMMARY
+# 11. FINAL VERIFICATION SUMMARY
 # --------------------------------------------------
 
 st.divider()
@@ -852,3 +1135,72 @@ st.write(
     "**Liveness verification:**",
     st.session_state.liveness_result or "NOT_STARTED"
 )
+
+st.write(
+    "**Passport-to-live face matching:**",
+    st.session_state.face_match_status or "NOT_STARTED"
+)
+
+if st.session_state.face_similarity is not None:
+    st.write(
+        "**Passport-to-live similarity:**",
+        "{:.4f}".format(st.session_state.face_similarity)
+    )
+
+if st.session_state.passport_watchlist_result is not None:
+    passport_result = st.session_state.passport_watchlist_result
+    if passport_result.get("found") is True:
+        st.write("**Passport-details watchlist:** POSSIBLE MATCH")
+    elif passport_result.get("found") is False:
+        st.write("**Passport-details watchlist:** NO MATCH")
+    else:
+        st.write("**Passport-details watchlist:** MANUAL REVIEW")
+
+if st.session_state.face_watchlist_result is not None:
+    face_result = st.session_state.face_watchlist_result
+    face_status = face_result.get("status", "ERROR")
+    st.write(
+        "**Face watchlist:**",
+        face_status.replace("_", " ")
+    )
+
+if st.session_state.final_status:
+    st.divider()
+    st.subheader("Final Verification Decision")
+
+    if st.session_state.final_status == "VERIFIED":
+        st.success("VERIFIED")
+    elif st.session_state.final_status == "WATCHLIST ALERT":
+        st.error("WATCHLIST ALERT")
+    elif st.session_state.final_status == "MANUAL REVIEW":
+        st.warning("MANUAL REVIEW")
+    else:
+        st.error(st.session_state.final_status)
+
+    st.write(st.session_state.final_reason)
+
+elif (
+    st.session_state.liveness_result is not None
+    and (
+        st.session_state.liveness_result != "LIVE CANDIDATE"
+        or st.session_state.face_match_status is not None
+    )
+):
+    from decision_engine.final_decision import make_final_decision
+
+    final_decision = make_final_decision(
+        document_status=st.session_state.document_status,
+        liveness_result=st.session_state.liveness_result,
+        face_match_status=st.session_state.face_match_status,
+        passport_watchlist_result=st.session_state.passport_watchlist_result,
+        face_watchlist_result=st.session_state.face_watchlist_result
+    )
+
+    st.subheader("Final Verification Decision")
+
+    if final_decision["status"] == "MANUAL REVIEW":
+        st.warning(final_decision["status"])
+    else:
+        st.error(final_decision["status"])
+
+    st.write(final_decision["reason"])
