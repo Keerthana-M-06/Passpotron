@@ -6,6 +6,12 @@ import hashlib
 import tempfile
 import subprocess
 import streamlit as st
+import uuid
+
+
+class VerificationHalt(Exception):
+    """Stop the current document-verification attempt without stopping the page."""
+
 
 
 # --------------------------------------------------
@@ -202,6 +208,40 @@ for key, value in default_values.items():
     if key not in st.session_state:
         st.session_state[key] = value
 
+# A new uploader key is created for every passenger. This is important because
+# Streamlit file_uploader values cannot safely be cleared by assigning None
+# after the widget has been created.
+if "passenger_session_id" not in st.session_state:
+    st.session_state.passenger_session_id = 0
+if "screening_attempt_id" not in st.session_state:
+    st.session_state.screening_attempt_id = uuid.uuid4().hex
+
+
+def reset_passenger_session():
+    """
+    Clear all state belonging to the current passenger and prepare a fresh
+    passport uploader for the next passenger.
+    """
+    next_session_id = st.session_state.passenger_session_id + 1
+
+    # Remove a leftover live-face image if one still exists.
+    old_live_face_path = st.session_state.get("live_face_path")
+    if old_live_face_path and os.path.isfile(old_live_face_path):
+        try:
+            os.remove(old_live_face_path)
+        except OSError as cleanup_error:
+            st.warning(
+                "Could not remove the previous temporary live-face image: "
+                + str(cleanup_error)
+            )
+
+    # Reset all passenger-specific verification data.
+    for key, value in default_values.items():
+        st.session_state[key] = value
+
+    # Changing this ID gives the next passenger a brand-new empty uploader.
+    st.session_state.passenger_session_id = next_session_id
+    st.session_state.screening_attempt_id = uuid.uuid4().hex
 
 # --------------------------------------------------
 # 4. PASSPORT UPLOAD
@@ -211,7 +251,10 @@ st.header("Step 1: Upload Passport")
 
 uploaded_file = st.file_uploader(
     "Upload your passport image",
-    type=["jpg", "jpeg", "png"]
+    type=["jpg", "jpeg", "png"],
+    key="passport_uploader_{}".format(
+        st.session_state.passenger_session_id
+    )
 )
 
 if uploaded_file is not None:
@@ -223,7 +266,7 @@ if uploaded_file is not None:
 
     # Reset previous results if a different passport is uploaded
     if current_signature != st.session_state.passport_signature:
-
+        st.session_state.screening_attempt_id = uuid.uuid4().hex
         st.session_state.passport_signature = current_signature
         st.session_state.passport_file = file_bytes
 
@@ -341,7 +384,7 @@ if uploaded_file is not None:
                         "Please upload a clearer image."
                     )
 
-                    st.stop()
+                    raise VerificationHalt()
 
                 # ----------------------------------
                 # B. MRZ EXTRACTION
@@ -367,7 +410,7 @@ if uploaded_file is not None:
                         "Please upload a clearer passport image."
                     )
 
-                    st.stop()
+                    raise VerificationHalt()
 
                 # ----------------------------------
                 # C. MRZ PARSING
@@ -392,7 +435,7 @@ if uploaded_file is not None:
                         "MRZ information could not be parsed successfully."
                     )
 
-                    st.stop()
+                    raise VerificationHalt()
 
                 # ----------------------------------
                 # D. VISUAL AND MRZ COMPARISON
@@ -460,6 +503,11 @@ if uploaded_file is not None:
                 # Remove temporary passport image
                 if temp_path and os.path.exists(temp_path):
                     os.remove(temp_path)
+
+        except VerificationHalt:
+            # OCR/MRZ failure was already recorded and displayed above.
+            # Continue rendering the remaining page, including Next Person.
+            pass
 
         except Exception as error:
 
@@ -1114,8 +1162,9 @@ if liveness_result:
         )
 
 
+
 # --------------------------------------------------
-# 11. FINAL VERIFICATION SUMMARY
+# 11. FINAL VERIFICATION SUMMARY + HISTORY SAVING
 # --------------------------------------------------
 
 st.divider()
@@ -1149,58 +1198,150 @@ if st.session_state.face_similarity is not None:
 
 if st.session_state.passport_watchlist_result is not None:
     passport_result = st.session_state.passport_watchlist_result
+
     if passport_result.get("found") is True:
         st.write("**Passport-details watchlist:** POSSIBLE MATCH")
+
     elif passport_result.get("found") is False:
         st.write("**Passport-details watchlist:** NO MATCH")
+
     else:
         st.write("**Passport-details watchlist:** MANUAL REVIEW")
 
 if st.session_state.face_watchlist_result is not None:
     face_result = st.session_state.face_watchlist_result
+
     face_status = face_result.get("status", "ERROR")
+
     st.write(
         "**Face watchlist:**",
         face_status.replace("_", " ")
     )
 
-if st.session_state.final_status:
+
+# ----------------------------------------------
+# CALCULATE FINAL DECISION
+# ----------------------------------------------
+
+from decision_engine.final_decision import make_final_decision
+
+document_status = st.session_state.document_status
+liveness_result = st.session_state.liveness_result
+passport_face_status = st.session_state.passport_face_status
+
+# Save a record when:
+# 1. Document verification has failed or requires review.
+# 2. Passport face extraction has failed.
+# 3. Liveness verification has produced a result.
+
+screening_completed = (
+    document_status not in ("NOT_STARTED",)
+    and (
+        document_status != "PASSED"
+        or passport_face_status == "FAILED"
+        or liveness_result is not None
+    )
+)
+
+if screening_completed:
+
+    final_decision = make_final_decision(
+        document_status=document_status,
+        liveness_result=liveness_result,
+        face_match_status=st.session_state.face_match_status,
+        passport_watchlist_result=(
+            st.session_state.passport_watchlist_result
+        ),
+        face_watchlist_result=(
+            st.session_state.face_watchlist_result
+        )
+    )
+
+    st.session_state.final_status = final_decision["status"]
+    st.session_state.final_reason = final_decision["reason"]
+
     st.divider()
     st.subheader("Final Verification Decision")
 
-    if st.session_state.final_status == "VERIFIED":
-        st.success("VERIFIED")
-    elif st.session_state.final_status == "WATCHLIST ALERT":
-        st.error("WATCHLIST ALERT")
-    elif st.session_state.final_status == "MANUAL REVIEW":
-        st.warning("MANUAL REVIEW")
-    else:
-        st.error(st.session_state.final_status)
+    if final_decision["status"] == "VERIFIED":
+        st.success(final_decision["status"])
 
-    st.write(st.session_state.final_reason)
+    elif final_decision["status"] == "WATCHLIST ALERT":
+        st.error(final_decision["status"])
 
-elif (
-    st.session_state.liveness_result is not None
-    and (
-        st.session_state.liveness_result != "LIVE CANDIDATE"
-        or st.session_state.face_match_status is not None
-    )
-):
-    from decision_engine.final_decision import make_final_decision
-
-    final_decision = make_final_decision(
-        document_status=st.session_state.document_status,
-        liveness_result=st.session_state.liveness_result,
-        face_match_status=st.session_state.face_match_status,
-        passport_watchlist_result=st.session_state.passport_watchlist_result,
-        face_watchlist_result=st.session_state.face_watchlist_result
-    )
-
-    st.subheader("Final Verification Decision")
-
-    if final_decision["status"] == "MANUAL REVIEW":
+    elif final_decision["status"] == "MANUAL REVIEW":
         st.warning(final_decision["status"])
+
     else:
         st.error(final_decision["status"])
 
     st.write(final_decision["reason"])
+
+    # ------------------------------------------
+    # SAVE SCREENING HISTORY
+    # ------------------------------------------
+
+    try:
+
+        from watchlist.screening_history import (
+            initialize_history_database,
+            save_screening_event
+        )
+
+        initialize_history_database()
+
+        document_result = st.session_state.document_result or {}
+
+        mrz_data = document_result.get("mrz") or {}
+
+        inserted = save_screening_event(
+            attempt_id=st.session_state.screening_attempt_id,
+            mrz_data=mrz_data,
+            final_status=final_decision["status"],
+            reason=final_decision["reason"],
+            passport_watchlist_result=(
+                st.session_state.passport_watchlist_result
+            ),
+            face_watchlist_result=(
+                st.session_state.face_watchlist_result
+            ),
+            face_similarity=st.session_state.face_similarity
+        )
+
+        if inserted:
+            st.success("Screening record saved to passenger history.")
+
+    except Exception as history_error:
+
+        st.error("Could not save the screening history.")
+        st.exception(history_error)
+
+else:
+
+    st.info(
+        "Complete document and liveness verification "
+        "to obtain the final verification decision."
+    )
+
+
+# --------------------------------------------------
+# 12. NEXT PERSON
+# --------------------------------------------------
+
+if uploaded_file is not None:
+    st.divider()
+    st.caption(
+        "When this passenger's screening is complete, or if you want to "
+        "abandon the current attempt, select Next Person to clear the "
+        "current passenger and upload a new passport."
+    )
+
+    if st.button(
+        "Next Person",
+        key="next_person_{}".format(
+            st.session_state.passenger_session_id
+        ),
+        type="primary"
+    ):
+        reset_passenger_session()
+        st.rerun()

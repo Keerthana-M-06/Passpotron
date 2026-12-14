@@ -106,3 +106,44 @@ def get_all_face_records():
 
     finally:
         connection.close()
+
+def add_face_embedding(person_code, display_name, embedding):
+    """
+    Adds a new face-watchlist record without overwriting
+    an existing person_code.
+    """
+
+    connection = get_connection()
+
+    try:
+        cursor = connection.cursor()
+
+        embedding_bytes = embedding.tobytes()
+
+        cursor.execute("""
+            INSERT INTO face_watchlist (
+                person_code,
+                display_name,
+                embedding,
+                record_type,
+                created_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            person_code,
+            display_name,
+            sqlite3.Binary(embedding_bytes),
+            "ADMIN_ENROLLMENT",
+            datetime.now().isoformat()
+        ))
+
+        connection.commit()
+
+    except sqlite3.IntegrityError:
+        raise ValueError(
+            "This person code already exists in the face watchlist."
+        )
+
+    finally:
+        connection.close()
+

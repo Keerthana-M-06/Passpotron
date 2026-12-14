@@ -67,6 +67,11 @@ MAX_PREDICTION_AGE = 3.0
 # Camera freeze check.
 MAX_IDENTICAL_FRAMES = 30
 
+# After liveness succeeds, require a stable frontal image before saving.
+FRONTAL_CAPTURE_REQUIRED_FRAMES = 5
+MIN_FACE_WIDTH = 80
+MIN_FACE_HEIGHT = 80
+
 
 # =========================================================
 # 3. LOAD DLIB
@@ -374,6 +379,12 @@ def start_combined_webcam(live_face_output_path=None):
     previous_frame = None
     identical_frame_count = 0
 
+    # These flags control only the face capture after liveness succeeds.
+    # They do not restart or modify the liveness challenges.
+    liveness_passed = False
+    frontal_capture_frames = 0
+    face_capture_success = False
+
     # Default result if verification does not complete.
     returned_result = "INCONCLUSIVE"
 
@@ -427,6 +438,196 @@ def start_combined_webcam(live_face_output_path=None):
             )
 
             faces = face_detector(gray, 0)
+
+            # =================================================
+            # POST-LIVENESS: CAPTURE A FRONTAL, EYES-OPEN FACE
+            # =================================================
+            # Liveness has already passed. Keep using this same webcam
+            # session, but do not run the liveness challenges again.
+            if liveness_passed:
+
+                capture_status = "POSITION FACE IN CENTER"
+
+                if len(faces) == 0:
+                    frontal_capture_frames = 0
+                    capture_status = "SHOW YOUR FACE"
+
+                elif len(faces) > 1:
+                    frontal_capture_frames = 0
+                    capture_status = "ONLY ONE PERSON ALLOWED"
+
+                else:
+                    capture_face = faces[0]
+
+                    try:
+                        capture_landmarks = landmark_predictor(
+                            gray,
+                            capture_face
+                        )
+
+                        capture_points = np.array([
+                            (
+                                capture_landmarks.part(i).x,
+                                capture_landmarks.part(i).y
+                            )
+                            for i in range(68)
+                        ])
+
+                        capture_left_eye = capture_points[36:42]
+                        capture_right_eye = capture_points[42:48]
+
+                        capture_left_ear = calculate_ear(
+                            capture_left_eye
+                        )
+                        capture_right_ear = calculate_ear(
+                            capture_right_eye
+                        )
+
+                        capture_head_direction = estimate_head_direction(
+                            capture_points,
+                            original_frame.shape
+                        )
+
+                        both_eyes_open = (
+                            capture_left_ear >= EAR_THRESHOLD
+                            and capture_right_ear >= EAR_THRESHOLD
+                        )
+
+                        height, width = original_frame.shape[:2]
+
+                        x1 = max(0, capture_face.left())
+                        y1 = max(0, capture_face.top())
+                        x2 = min(width, capture_face.right())
+                        y2 = min(height, capture_face.bottom())
+
+                        frontal_face_crop = original_frame[y1:y2, x1:x2]
+
+                        face_size_is_valid = (
+                            frontal_face_crop.size > 0
+                            and frontal_face_crop.shape[1] >= MIN_FACE_WIDTH
+                            and frontal_face_crop.shape[0] >= MIN_FACE_HEIGHT
+                        )
+
+                        if (
+                            capture_head_direction == "CENTER"
+                            and both_eyes_open
+                            and face_size_is_valid
+                        ):
+                            frontal_capture_frames += 1
+                            capture_status = (
+                                "HOLD STILL - CAPTURING {}/{}".format(
+                                    frontal_capture_frames,
+                                    FRONTAL_CAPTURE_REQUIRED_FRAMES
+                                )
+                            )
+
+                            if (
+                                frontal_capture_frames
+                                >= FRONTAL_CAPTURE_REQUIRED_FRAMES
+                            ):
+                                output_directory = os.path.dirname(
+                                    os.path.abspath(live_face_output_path)
+                                )
+                                os.makedirs(
+                                    output_directory,
+                                    exist_ok=True
+                                )
+
+                                face_capture_success = cv2.imwrite(
+                                    live_face_output_path,
+                                    frontal_face_crop
+                                )
+
+                                if face_capture_success:
+                                    print(
+                                        "LIVE_FACE_SAVED",
+                                        live_face_output_path,
+                                        flush=True
+                                    )
+                                    capture_status = "FRONTAL FACE CAPTURED"
+                                else:
+                                    print(
+                                        "ERROR: Could not save frontal face.",
+                                        flush=True
+                                    )
+                                    frontal_capture_frames = 0
+                                    capture_status = "CAPTURE FAILED - TRY CENTERING AGAIN"
+                        else:
+                            frontal_capture_frames = 0
+
+                            if capture_head_direction != "CENTER":
+                                capture_status = "LOOK STRAIGHT AT CAMERA"
+                            elif not both_eyes_open:
+                                capture_status = "KEEP BOTH EYES OPEN"
+                            else:
+                                capture_status = "MOVE CLOSER TO CAMERA"
+
+                        cv2.putText(
+                            frame,
+                            "HEAD: " + capture_head_direction,
+                            (15, 40),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.65,
+                            (0, 255, 255),
+                            2
+                        )
+
+                    except Exception as error:
+                        frontal_capture_frames = 0
+                        capture_status = "FACE LANDMARKS NOT CLEAR"
+                        print(
+                            "Frontal capture landmark error:",
+                            error,
+                            flush=True
+                        )
+
+                cv2.putText(
+                    frame,
+                    "LIVENESS: PASSED",
+                    (15, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.70,
+                    (0, 255, 0),
+                    2
+                )
+
+                cv2.putText(
+                    frame,
+                    "FACE CAPTURE: " + capture_status,
+                    (15, 75),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (0, 255, 255),
+                    2
+                )
+
+                cv2.putText(
+                    frame,
+                    "Keep your face centered and both eyes open",
+                    (15, 110),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.48,
+                    (255, 255, 255),
+                    1
+                )
+
+                cv2.imshow(
+                    "Passpotron - Combined Liveness Detection",
+                    frame
+                )
+
+                if face_capture_success:
+                    break
+
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    print(
+                        "Q pressed during frontal face capture.",
+                        flush=True
+                    )
+                    break
+
+                # Do not run the liveness algorithm again after it passes.
+                continue
 
             number_of_faces = len(faces)
 
@@ -811,54 +1012,21 @@ def start_combined_webcam(live_face_output_path=None):
                     state["final_result"] = (
                         "VERIFICATION IN PROGRESS"
                     )
-                               # ---------------------------------------------
-               # 3H. SAVE LIVE FACE AFTER SUCCESSFUL LIVENESS
-               # ---------------------------------------------
-
+                # ---------------------------------------------
+                # 3H. LATCH SUCCESS AND MOVE TO FRONTAL CAPTURE
+                # ---------------------------------------------
+                # The next webcam frame will be used for the separate
+                # frontal/eyes-open capture phase above.
                 if (
-                   state["final_result"] == "LIVE CANDIDATE"
-                   and live_face_output_path
-               ):
-
-                   # Use the same dlib face rectangle detected
-                   # during this liveness session.
-                   height, width = original_frame.shape[:2]
-
-                   x1 = max(0, face.left())
-                   y1 = max(0, face.top())
-                   x2 = min(width, face.right())
-                   y2 = min(height, face.bottom())
-
-                   live_face_crop = original_frame[y1:y2, x1:x2]
-
-                   if live_face_crop.size > 0:
-
-                       saved = cv2.imwrite(
-                           live_face_output_path,
-                           live_face_crop
-                       )
-
-                       if saved:
-                           print(
-                               "LIVE_FACE_SAVED",
-                               live_face_output_path,
-                               flush=True
-                           )
-                       else:
-                           print(
-                               "ERROR: Could not save live face.",
-                               flush=True
-                           )
-
-                   else:
-                       print(
-                           "ERROR: Live face crop is empty.",
-                           flush=True
-                       )
-
-                   # Stop this same session immediately.
-                   # Do not capture a subsequent person's face.
-                   break
+                    state["final_result"] == "LIVE CANDIDATE"
+                    and live_face_output_path
+                ):
+                    liveness_passed = True
+                    frontal_capture_frames = 0
+                    print(
+                        "LIVENESS_PASSED: Waiting for frontal, eyes-open face.",
+                        flush=True
+                    )
 
             # =================================================
             # 4. DISPLAY
@@ -1100,16 +1268,23 @@ def start_combined_webcam(live_face_output_path=None):
         # Return only a recognized final result.
         # If verification is unfinished, return INCONCLUSIVE.
 
-        if state["final_result"] in [
+        if (
+            state["final_result"] == "LIVE CANDIDATE"
+            and live_face_output_path
+            and not face_capture_success
+        ):
+            # Liveness passed, but no usable frontal image was saved.
+            # Streamlit must not continue to face matching without that image.
+            returned_result = "INCONCLUSIVE"
+
+        elif state["final_result"] in [
             "LIVE CANDIDATE",
             "SPOOF SUSPECTED",
             "INCONCLUSIVE"
         ]:
-
             returned_result = state["final_result"]
 
         else:
-
             returned_result = "INCONCLUSIVE"
 
     print(

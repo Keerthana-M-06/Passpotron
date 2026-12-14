@@ -37,3 +37,4 @@ __pycache__/
 
 # Node dependencies
 node_modules/
+.streamlit/secrets.toml
