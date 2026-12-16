@@ -2,10 +2,12 @@
 import os
 import sys
 import argparse
+import sqlite3
+import hashlib
+
 import cv2
 import numpy as np
 
-# Make the project root available for imports.
 PROJECT_DIR = os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))
 )
@@ -20,12 +22,42 @@ from face_matching import (
 from watchlist.face_database import (
     initialize_face_database,
     save_face_embedding,
-    get_all_face_records
+    get_active_face_records
 )
 
+PASSPORT_DATABASE = os.path.join(
+    PROJECT_DIR, "database", "watchlist.db"
+)
 
-# Preliminary demonstration threshold.
 FACE_WATCHLIST_THRESHOLD = 0.60
+
+
+def generate_person_code(passport_number):
+    normalized = str(passport_number).strip().upper()
+
+    digest = hashlib.sha256(
+        normalized.encode("utf-8")
+    ).hexdigest()[:12].upper()
+
+    return "ADM_" + digest
+
+
+def get_passport_record(passport_number):
+    connection = sqlite3.connect(PASSPORT_DATABASE)
+
+    try:
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            SELECT passport_number, full_name, record_status
+            FROM watchlist
+            WHERE UPPER(TRIM(passport_number)) = ?
+        """, (str(passport_number).strip().upper(),))
+
+        return cursor.fetchone()
+
+    finally:
+        connection.close()
 
 
 def load_face_image(image_path):
@@ -42,34 +74,47 @@ def load_face_image(image_path):
             "Could not read image: " + image_path
         )
 
-    image_rgb = cv2.cvtColor(
+    return cv2.cvtColor(
         image_bgr,
         cv2.COLOR_BGR2RGB
     )
 
-    return image_rgb
 
-
-def enroll_person(person_code, display_name, image_path):
+def enroll_person(passport_number, image_path):
 
     initialize_face_database()
 
-    # Load the volunteer's reference face.
-    face_image = load_face_image(image_path)
+    # Verify that the passport exists.
+    passport = get_passport_record(passport_number)
+
+    if passport is None:
+        raise ValueError(
+            "Passport number is not present in the passport watchlist. "
+            "Add the passport record before enrolling its face."
+        )
+
+    stored_passport_number, display_name, passport_status = passport
+
+    person_code = generate_person_code(
+        stored_passport_number
+    )
 
     # Generate the FaceNet embedding.
+    face_image = load_face_image(image_path)
     embedding = generate_face_embedding(face_image)
 
-    # Save the embedding to SQLite.
+    # Save using the passport's exact status.
     save_face_embedding(
         person_code,
         display_name,
-        embedding
+        embedding,
+        passport_status
     )
 
     print("ENROLLMENT_SUCCESS")
     print("PERSON_CODE:", person_code)
     print("DISPLAY_NAME:", display_name)
+    print("RECORD_STATUS:", passport_status)
     print("EMBEDDING_SIZE:", embedding.shape)
 
 
@@ -77,17 +122,13 @@ def check_watchlist(live_image_path):
 
     initialize_face_database()
 
-    # Load the captured live face.
     live_face = load_face_image(live_image_path)
-
-    # Generate its embedding.
     live_embedding = generate_face_embedding(live_face)
 
-    # Retrieve all enrolled reference embeddings.
-    records = get_all_face_records()
+    # Only ACTIVE face records are considered.
+    records = get_active_face_records()
 
     if not records:
-
         print("WATCHLIST_RESULT:NO_RECORDS")
         return
 
@@ -156,17 +197,24 @@ if __name__ == "__main__":
         required=True
     )
 
-    # Enrollment command.
     enroll_parser = subparsers.add_parser("enroll")
 
-    enroll_parser.add_argument("--code", required=True)
-    enroll_parser.add_argument("--name", required=True)
-    enroll_parser.add_argument("--image", required=True)
+    enroll_parser.add_argument(
+        "--passport-number",
+        required=True
+    )
 
-    # Watchlist check command.
+    enroll_parser.add_argument(
+        "--image",
+        required=True
+    )
+
     check_parser = subparsers.add_parser("check")
 
-    check_parser.add_argument("--image", required=True)
+    check_parser.add_argument(
+        "--image",
+        required=True
+    )
 
     args = parser.parse_args()
 
@@ -175,8 +223,7 @@ if __name__ == "__main__":
         if args.operation == "enroll":
 
             enroll_person(
-                args.code,
-                args.name,
+                args.passport_number,
                 args.image
             )
 

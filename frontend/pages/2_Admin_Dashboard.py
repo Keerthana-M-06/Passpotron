@@ -190,45 +190,159 @@ st.divider()
 
 st.header("Dashboard Overview")
 
+# Each metric has a View Records button. The selected filter is kept
+# in session_state so the matching passenger details remain visible
+# after Streamlit reruns the page.
+
+if "dashboard_record_filter" not in st.session_state:
+    st.session_state.dashboard_record_filter = None
+
+
+def metric_with_view_button(column, label, value, status_filter):
+    with column:
+        st.metric(label, value)
+        if st.button(
+            "View records",
+            key="view_metric_" + status_filter,
+            use_container_width=True
+        ):
+            st.session_state.dashboard_record_filter = status_filter
+
+
 metric1, metric2, metric3 = st.columns(3)
 
-with metric1:
+metric_with_view_button(
+    metric1, "Total Passengers", counts["total"], "ALL"
+)
 
-    st.metric(
-        "Total Passengers",
-        counts["total"]
-    )
+metric_with_view_button(
+    metric2, "Verified Passengers", counts["verified"], "VERIFIED"
+)
 
-with metric2:
-
-    st.metric(
-        "Verified Passengers",
-        counts["verified"]
-    )
-
-with metric3:
-
-    st.metric(
-        "Watchlist Alerts",
-        counts["alerts"]
-    )
+metric_with_view_button(
+    metric3, "Watchlist Alerts", counts["alerts"], "WATCHLIST ALERT"
+)
 
 
 metric4, metric5 = st.columns(2)
 
-with metric4:
+metric_with_view_button(
+    metric4, "Manual Reviews", counts["manual_review"], "MANUAL REVIEW"
+)
 
-    st.metric(
-        "Manual Reviews",
-        counts["manual_review"]
-    )
+metric_with_view_button(
+    metric5, "Verification Failed", counts["failed"], "VERIFICATION FAILED"
+)
 
-with metric5:
 
-    st.metric(
-        "Verification Failed",
-        counts["failed"]
-    )
+# -----------------------------------------
+# CLICKED METRIC: PASSENGER DETAILS
+# -----------------------------------------
+
+selected_filter = st.session_state.dashboard_record_filter
+
+if selected_filter:
+
+    st.divider()
+
+    filter_titles = {
+        "ALL": "All Passenger Screening Records",
+        "VERIFIED": "Verified Passengers",
+        "WATCHLIST ALERT": "Watchlist Alert Records",
+        "MANUAL REVIEW": "Passengers Requiring Manual Review",
+        "VERIFICATION FAILED": "Failed Verification Records"
+    }
+
+    title = filter_titles.get(selected_filter, "Passenger Records")
+
+    st.subheader(title)
+
+    filtered_records = [
+        record for record in history
+        if (
+            selected_filter == "ALL"
+            or str(record.get("final_status", "")).upper() == selected_filter
+        )
+    ]
+
+    if not filtered_records:
+        st.info("No records are available for this category.")
+    else:
+        st.caption(
+            "{} record(s) found. Expand a passenger to inspect the "
+            "screening information and reason for the result.".format(
+                len(filtered_records)
+            )
+        )
+
+        for index, record in enumerate(filtered_records):
+
+            passenger_name = (
+                record.get("passenger_name") or "Unknown Passenger"
+            )
+            passport_number = (
+                record.get("passport_number") or "Unavailable"
+            )
+            final_status = record.get("final_status") or "Unknown"
+
+            with st.expander(
+                "{} | {} | {}".format(
+                    passenger_name,
+                    passport_number,
+                    final_status
+                ),
+                expanded=(index == 0)
+            ):
+
+                detail_col1, detail_col2 = st.columns(2)
+
+                with detail_col1:
+                    st.write("**Passenger Name:**", passenger_name)
+                    st.write("**Passport Number:**", passport_number)
+                    st.write(
+                        "**Date of Birth:**",
+                        record.get("date_of_birth") or "Unavailable"
+                    )
+                    st.write(
+                        "**Screened At:**",
+                        record.get("screened_at") or "Unavailable"
+                    )
+
+                with detail_col2:
+                    st.write("**Final Status:**", final_status)
+                    st.write(
+                        "**Alert Source:**",
+                        record.get("alert_source") or "Not applicable"
+                    )
+                    st.write(
+                        "**Face Similarity:**",
+                        (
+                            "{:.4f}".format(record["face_similarity"])
+                            if record.get("face_similarity") is not None
+                            else "Not available"
+                        )
+                    )
+
+                st.write("**System Decision / Reason:**")
+                st.info(record.get("reason") or "No reason was recorded.")
+
+                matched_record = record.get("matched_record")
+
+                if matched_record:
+                    st.write("**Matched Watchlist Information:**")
+                    try:
+                        matched_data = (
+                            json.loads(matched_record)
+                            if isinstance(matched_record, str)
+                            else matched_record
+                        )
+                        st.json(matched_data)
+                    except (ValueError, TypeError):
+                        st.write(matched_record)
+
+    if st.button("Clear selected records", key="clear_dashboard_filter"):
+        st.session_state.dashboard_record_filter = None
+        st.rerun()
 
 
 # -----------------------------------------
@@ -657,11 +771,12 @@ def process_watchlist_enrollment(
 
 st.divider()
 
-overview_tab, alerts_tab, history_tab, enrollment_tab = st.tabs([
+overview_tab, alerts_tab, history_tab, enrollment_tab, management_tab = st.tabs([
     "Overview",
     "Watchlist Alerts",
     "Passenger History",
-    "Add to Watchlist"
+    "Add to Watchlist",
+    "Watchlist Management"
 ])
 
 
@@ -938,6 +1053,664 @@ with enrollment_tab:
 
                 st.exception(error)
 
+
+# -----------------------------------------
+# WATCHLIST MANAGEMENT TAB
+# -----------------------------------------
+
+with management_tab:
+
+    from watchlist.admin_management import (
+        initialize_management_database,
+        get_passport_records_for_admin,
+        get_face_records_for_admin,
+        get_passport_record_details,
+        get_face_record_details,
+        update_passport_status,
+        delete_passport_record,
+        update_face_status,
+        delete_face_record,
+        get_admin_audit_history
+    )
+
+    st.subheader("Watchlist Management")
+
+    st.write(
+        "View, deactivate, reactivate and permanently delete "
+        "passport and face watchlist records."
+    )
+
+    try:
+
+        initialize_management_database()
+
+        # ---------------------------------
+        # MANAGEMENT SUBTABS
+        # ---------------------------------
+
+        passport_management_tab, face_management_tab, audit_tab = st.tabs([
+            "Passport Records",
+            "Face Records",
+            "Admin Audit History"
+        ])
+
+        # =================================
+        # PASSPORT RECORD MANAGEMENT
+        # =================================
+
+        with passport_management_tab:
+
+            st.markdown("### Passport Watchlist Records")
+
+            passport_records = get_passport_records_for_admin()
+
+            if not passport_records:
+
+                st.info("No passport watchlist records found.")
+
+            else:
+
+                active_count = sum(
+                    1 for record in passport_records
+                    if str(record["record_status"]).upper() == "ACTIVE"
+                )
+
+                inactive_count = len(passport_records) - active_count
+
+                count_col1, count_col2, count_col3 = st.columns(3)
+
+                count_col1.metric(
+                    "Total Passport Records",
+                    len(passport_records)
+                )
+
+                count_col2.metric(
+                    "Active",
+                    active_count
+                )
+
+                count_col3.metric(
+                    "Inactive",
+                    inactive_count
+                )
+
+                passport_filter = st.selectbox(
+                    "Filter passport records",
+                    ["ALL", "ACTIVE", "INACTIVE"],
+                    key="passport_management_filter"
+                )
+
+                filtered_passports = [
+                    record for record in passport_records
+                    if (
+                        passport_filter == "ALL"
+                        or str(record["record_status"]).upper()
+                        == passport_filter
+                    )
+                ]
+
+                st.caption(
+                    "{} passport record(s) displayed.".format(
+                        len(filtered_passports)
+                    )
+                )
+
+                for record in filtered_passports:
+
+                    record_id = record["id"]
+                    status = str(
+                        record["record_status"] or "ACTIVE"
+                    ).upper()
+
+                    with st.expander(
+                        "{} | {} | {}".format(
+                            record["full_name"],
+                            record["passport_number"],
+                            status
+                        )
+                    ):
+
+                        detail_col1, detail_col2 = st.columns(2)
+
+                        with detail_col1:
+
+                            st.write("**Record ID:**", record_id)
+                            st.write(
+                                "**Full Name:**",
+                                record["full_name"]
+                            )
+                            st.write(
+                                "**Passport Number:**",
+                                record["passport_number"]
+                            )
+
+                        with detail_col2:
+
+                            st.write(
+                                "**Date of Birth:**",
+                                record["date_of_birth"]
+                            )
+                            st.write(
+                                "**Reason:**",
+                                record["reason"]
+                            )
+
+                            if status == "ACTIVE":
+                                st.success("ACTIVE")
+                            else:
+                                st.warning("INACTIVE")
+
+                        st.divider()
+
+                        # View complete database record.
+                        if st.button(
+                            "Refresh Record Details",
+                            key="passport_details_" + str(record_id)
+                        ):
+
+                            details = get_passport_record_details(
+                                record_id
+                            )
+
+                            if details:
+                                st.json(details)
+                            else:
+                                st.error("Record no longer exists.")
+
+                        action_col1, action_col2 = st.columns(2)
+
+                        # -------------------------
+                        # DEACTIVATE / REACTIVATE
+                        # -------------------------
+
+                        with action_col1:
+
+                            if status == "ACTIVE":
+
+                                if st.button(
+                                    "Deactivate Record",
+                                    key="passport_deactivate_" + str(record_id),
+                                    use_container_width=True
+                                ):
+
+                                    try:
+
+                                        update_passport_status(
+                                            record_id,
+                                            "INACTIVE"
+                                        )
+
+                                        st.success(
+                                            "Passport record deactivated. "
+                                            "Its linked admin-enrolled face "
+                                            "record was also deactivated, "
+                                            "if present."
+                                        )
+
+                                        st.rerun()
+
+                                    except Exception as error:
+                                        st.error(str(error))
+
+                            else:
+
+                                if st.button(
+                                    "Reactivate Record",
+                                    key="passport_reactivate_" + str(record_id),
+                                    use_container_width=True
+                                ):
+
+                                    try:
+
+                                        update_passport_status(
+                                            record_id,
+                                            "ACTIVE"
+                                        )
+
+                                        st.success(
+                                            "Passport record reactivated. "
+                                            "Its linked admin-enrolled face "
+                                            "record was also reactivated, "
+                                            "if present."
+                                        )
+
+                                        st.rerun()
+
+                                    except Exception as error:
+                                        st.error(str(error))
+
+                        # -------------------------
+                        # PERMANENT DELETE
+                        # -------------------------
+
+                        
+# -------------------------
+# PASSWORD-PROTECTED DELETE
+# -------------------------
+
+                        with action_col2:
+
+                            confirm_delete = st.checkbox(
+                            "I confirm permanent deletion",
+                            key="passport_confirm_delete_" + str(record_id)
+                            )
+
+                            delete_password = st.text_input(
+                            "Enter admin password",
+                            type="password",
+                            key="passport_delete_password_" + str(record_id)
+                            )
+
+                            if st.button(
+                                "Delete Permanently",
+                                key="passport_delete_" + str(record_id),
+                                disabled=not confirm_delete,
+                                type="primary",
+                                use_container_width=True
+                            ):
+
+                                if not authenticate_admin(delete_password):
+
+                                    st.error("Incorrect admin password. Record was not deleted.")
+
+                                else:
+
+                                    try:
+
+                                        delete_passport_record(record_id)
+
+                                        st.success(
+                                            "Passport record permanently deleted. "
+                                            "Any linked admin-enrolled face record was also deleted. "
+                                            "Audit history retained."
+                                        )
+
+                                        st.rerun()
+
+                                    except Exception as error:
+
+                                        st.error("Deletion failed.")
+                                        st.exception(error)
+
+
+        # =================================
+        # FACE RECORD MANAGEMENT
+        # =================================
+
+        with face_management_tab:
+
+            st.markdown("### Face Watchlist Records")
+
+            face_records = get_face_records_for_admin()
+
+            if not face_records:
+
+                st.info("No face watchlist records found.")
+
+            else:
+
+                active_face_count = sum(
+                    1 for record in face_records
+                    if str(record["record_status"]).upper() == "ACTIVE"
+                )
+
+                inactive_face_count = (
+                    len(face_records) - active_face_count
+                )
+
+                face_count_col1, face_count_col2, face_count_col3 = (
+                    st.columns(3)
+                )
+
+                face_count_col1.metric(
+                    "Total Face Records",
+                    len(face_records)
+                )
+
+                face_count_col2.metric(
+                    "Active",
+                    active_face_count
+                )
+
+                face_count_col3.metric(
+                    "Inactive",
+                    inactive_face_count
+                )
+
+                face_filter = st.selectbox(
+                    "Filter face records",
+                    [
+                        "ALL",
+                        "ACTIVE",
+                        "INACTIVE",
+                        "DEMO_WATCHLIST",
+                        "ADMIN_ENROLLMENT"
+                    ],
+                    key="face_management_filter"
+                )
+
+                filtered_faces = []
+
+                for record in face_records:
+
+                    status = str(
+                        record["record_status"] or "ACTIVE"
+                    ).upper()
+
+                    record_type = str(
+                        record["record_type"] or ""
+                    ).upper()
+
+                    if face_filter == "ALL":
+                        filtered_faces.append(record)
+
+                    elif face_filter in ("ACTIVE", "INACTIVE"):
+                        if status == face_filter:
+                            filtered_faces.append(record)
+
+                    elif record_type == face_filter:
+                        filtered_faces.append(record)
+
+                st.caption(
+                    "{} face record(s) displayed.".format(
+                        len(filtered_faces)
+                    )
+                )
+
+                for record in filtered_faces:
+
+                    person_code = record["person_code"]
+
+                    status = str(
+                        record["record_status"] or "ACTIVE"
+                    ).upper()
+
+                    record_type = record["record_type"]
+
+                    with st.expander(
+                        "{} | {} | {}".format(
+                            record["display_name"],
+                            person_code,
+                            status
+                        )
+                    ):
+
+                        face_col1, face_col2 = st.columns(2)
+
+                        with face_col1:
+
+                            st.write(
+                                "**Record ID:**",
+                                record["id"]
+                            )
+
+                            st.write(
+                                "**Person Code:**",
+                                person_code
+                            )
+
+                            st.write(
+                                "**Display Name:**",
+                                record["display_name"]
+                            )
+
+                        with face_col2:
+
+                            st.write(
+                                "**Record Type:**",
+                                record_type
+                            )
+
+                            st.write(
+                                "**Created At:**",
+                                record["created_at"] or "Unavailable"
+                            )
+
+                            if status == "ACTIVE":
+                                st.success("ACTIVE")
+                            else:
+                                st.warning("INACTIVE")
+
+                        if record_type == "ADMIN_ENROLLMENT":
+
+                            st.caption(
+                                "This is an admin-enrolled face record. "
+                                "If its associated passport record exists, "
+                                "management actions will also update that "
+                                "passport record."
+                            )
+
+                        else:
+
+                            st.caption(
+                                "This is a demo face record. It is managed "
+                                "independently of passport records."
+                            )
+
+                        if st.button(
+                            "Refresh Face Details",
+                            key="face_details_" + person_code
+                        ):
+
+                            details = get_face_record_details(
+                                person_code
+                            )
+
+                            if details:
+                                st.json(details)
+                            else:
+                                st.error("Face record no longer exists.")
+
+                        face_action_col1, face_action_col2 = st.columns(2)
+
+                        # -------------------------
+                        # DEACTIVATE / REACTIVATE
+                        # -------------------------
+
+                        with face_action_col1:
+
+                            if status == "ACTIVE":
+
+                                if st.button(
+                                    "Deactivate Face",
+                                    key="face_deactivate_" + person_code,
+                                    use_container_width=True
+                                ):
+
+                                    try:
+
+                                        update_face_status(
+                                            person_code,
+                                            "INACTIVE"
+                                        )
+
+                                        st.success(
+                                            "Face record deactivated. "
+                                            "Its linked admin-enrolled passport "
+                                            "record was also deactivated, "
+                                            "if present."
+                                        )
+
+                                        st.rerun()
+
+                                    except Exception as error:
+                                        st.error(str(error))
+
+                            else:
+
+                                if st.button(
+                                    "Reactivate Face",
+                                    key="face_reactivate_" + person_code,
+                                    use_container_width=True
+                                ):
+
+                                    try:
+
+                                        update_face_status(
+                                            person_code,
+                                            "ACTIVE"
+                                        )
+
+                                        st.success(
+                                            "Face record reactivated. "
+                                            "Its linked admin-enrolled passport "
+                                            "record was also reactivated, "
+                                            "if present."
+                                        )
+
+                                        st.rerun()
+
+                                    except Exception as error:
+                                        st.error(str(error))
+
+                        # -------------------------
+                        # PERMANENT DELETE
+                        # -------------------------
+
+                        
+# -------------------------
+# PASSWORD-PROTECTED DELETE
+# -------------------------
+
+                        with face_action_col2:
+
+                            confirm_face_delete = st.checkbox(
+                                "I confirm permanent deletion",
+                                key="face_confirm_delete_" + person_code
+                            )
+
+                            face_delete_password = st.text_input(
+                                "Enter admin password",
+                                type="password",
+                                key="face_delete_password_" + person_code
+                            )
+
+                            if st.button(
+                                "Delete Permanently",
+                                key="face_delete_" + person_code,
+                                disabled=not confirm_face_delete,
+                                type="primary",
+                                use_container_width=True
+                            ):
+
+                                if not authenticate_admin(face_delete_password):
+
+                                    st.error("Incorrect admin password. Record was not deleted.")
+
+                                else:
+
+                                    try:
+
+                                        delete_face_record(person_code)
+
+                                        st.success(
+                                            "Face record permanently deleted. "
+                                            "Its linked admin-enrolled passport record "
+                                            "was also deleted, if present. Audit history retained."
+                                        )
+
+                                        st.rerun()
+
+                                    except Exception as error:
+
+                                        st.error("Deletion failed.")
+                                        st.exception(error)
+
+
+        # =================================
+        # ADMIN AUDIT HISTORY
+        # =================================
+
+        with audit_tab:
+
+            st.markdown("### Administrative Action History")
+
+            st.write(
+                "This history records passport and face record "
+                "deactivation, reactivation and permanent deletion."
+            )
+
+            audit_records = get_admin_audit_history(limit=300)
+
+            if not audit_records:
+
+                st.info("No administrative actions have been recorded yet.")
+
+            else:
+
+                audit_display = []
+
+                for audit in audit_records:
+
+                    try:
+
+                        details = json.loads(
+                            audit["details"] or "{}"
+                        )
+
+                    except (ValueError, TypeError):
+
+                        details = audit["details"]
+
+                    audit_display.append({
+
+                        "Date and Time": audit["performed_at"],
+
+                        "Action": audit["action"],
+
+                        "Record Type": audit["record_type"],
+
+                        "Record Identifier": audit["record_identifier"],
+
+                        "Performed By": audit["performed_by"],
+
+                        "Details": json.dumps(
+                            details,
+                            ensure_ascii=False
+                        )
+
+                    })
+
+                st.dataframe(
+                    audit_display,
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+                st.caption(
+                    "The latest 300 administrative actions are displayed. "
+                    "Audit entries are retained independently of deleted "
+                    "watchlist records."
+                )
+
+                with st.expander("Inspect individual audit entries"):
+
+                    for audit in audit_records:
+
+                        with st.container():
+
+                            st.write(
+                                "**{} | {} | {}**".format(
+                                    audit["performed_at"],
+                                    audit["action"],
+                                    audit["record_identifier"]
+                                )
+                            )
+
+                            try:
+                                st.json(
+                                    json.loads(audit["details"] or "{}")
+                                )
+                            except (ValueError, TypeError):
+                                st.write(audit["details"])
+
+                            st.divider()
+
+    except Exception as error:
+
+        st.error("Could not load Watchlist Management.")
+
+        st.exception(error)
 
 # -----------------------------------------
 # FOOTER
